@@ -2,6 +2,12 @@
   "name": "pi-telegram-2",
   "version": "0.1.0-fork.1",
   "description": "Telegram DM bridge for Pi with console replies, session handoff, and portable profiles.",
+  "author": "Damiano Falcioni",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/damianofalcioni/pi-telegram-2.git"
+  },
+  "homepage": "https://github.com/damianofalcioni/pi-telegram-2#readme",
   "type": "module",
   "keywords": ["pi-package", "pi", "telegram", "bot", "extension"],
   "license": "MIT",
