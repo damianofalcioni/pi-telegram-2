@@ -1,11 +1,12 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
-import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 
-import type { ImageContent, TextContent } from "@mariozechner/pi-ai";
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { getTelegramBotKey, tryLockTelegramBot, type TelegramConnectionLock } from "./connection-lock.ts";
 
 interface TelegramConfig {
 	botToken?: string;
@@ -15,11 +16,33 @@ interface TelegramConfig {
 	lastUpdateId?: number;
 }
 
+const newSessionCommand = "new-session";
+const connectionHandoffKey = Symbol.for("pi-telegram.connection-handoff");
+type ConnectionHandoff = {
+	agentDir: string;
+	lock?: TelegramConnectionLock;
+	releaseTimer?: ReturnType<typeof setTimeout>;
+} & (
+	| { reason: "new"; targetSessionFile?: string; replyChatId?: number }
+	| { reason: "reload"; sessionId: string }
+);
+const processState = globalThis as typeof globalThis & { [connectionHandoffKey]?: ConnectionHandoff };
+
 interface TelegramApiResponse<T> {
 	ok: boolean;
 	result?: T;
 	description?: string;
 	error_code?: number;
+	parameters?: { retry_after?: number };
+}
+
+class TelegramRateLimitError extends Error {
+	readonly retryAfterSeconds: number;
+
+	constructor(message: string, retryAfterSeconds: number) {
+		super(message);
+		this.retryAfterSeconds = retryAfterSeconds;
+	}
 }
 
 interface TelegramUser {
@@ -124,13 +147,18 @@ interface DownloadedTelegramFile {
 
 interface PendingTelegramTurn {
 	chatId: number;
-	replyToMessageId: number;
 	queuedAttachments: QueuedAttachment[];
 	content: Array<TextContent | ImageContent>;
 	historyText: string;
 }
 
 type ActiveTelegramTurn = PendingTelegramTurn;
+
+interface ConsoleMirror {
+	chatId: number;
+	signal: AbortSignal;
+	errorMessage?: string;
+}
 
 interface QueuedAttachment {
 	path: string;
@@ -151,12 +179,14 @@ interface TelegramMediaGroupState {
 	flushTimer?: ReturnType<typeof setTimeout>;
 }
 
-const CONFIG_PATH = join(homedir(), ".pi", "agent", "telegram.json");
-const TEMP_DIR = join(homedir(), ".pi", "agent", "tmp", "telegram");
 const TELEGRAM_PREFIX = "[telegram]";
 const MAX_MESSAGE_LENGTH = 4096;
 const MAX_ATTACHMENTS_PER_TURN = 10;
 const PREVIEW_THROTTLE_MS = 750;
+const CONNECTION_HANDOFF_TIMEOUT_MS = 60_000;
+const CONSOLE_SEND_TIMEOUT_MS = 10_000;
+const CONSOLE_MAX_RATE_LIMIT_RETRIES = 2;
+const CONSOLE_MAX_RETRY_DELAY_SECONDS = 30;
 const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 
@@ -244,8 +274,12 @@ function chunkParagraphs(text: string): string[] {
 				lineCurrent = line;
 				continue;
 			}
-			for (let i = 0; i < line.length; i += MAX_MESSAGE_LENGTH) {
-				lineChunks.push(line.slice(i, i + MAX_MESSAGE_LENGTH));
+			for (let i = 0; i < line.length; ) {
+				let end = Math.min(i + MAX_MESSAGE_LENGTH, line.length);
+				// Don't split a Unicode code point across two Telegram messages.
+				if (end < line.length && line.codePointAt(end - 1)! > 0xffff) end--;
+				lineChunks.push(line.slice(i, end));
+				i = end;
 			}
 		}
 		if (lineCurrent.length > 0) lineChunks.push(lineCurrent);
@@ -271,7 +305,7 @@ function chunkParagraphs(text: string): string[] {
 
 async function readConfig(): Promise<TelegramConfig> {
 	try {
-		const content = await readFile(CONFIG_PATH, "utf8");
+		const content = await readFile(join(getAgentDir(), "telegram.json"), "utf8");
 		const parsed = JSON.parse(content) as TelegramConfig;
 		return parsed;
 	} catch {
@@ -280,16 +314,32 @@ async function readConfig(): Promise<TelegramConfig> {
 }
 
 async function writeConfig(config: TelegramConfig): Promise<void> {
-	await mkdir(join(homedir(), ".pi", "agent"), { recursive: true });
-	await writeFile(CONFIG_PATH, JSON.stringify(config, null, "\t") + "\n", "utf8");
+	const agentDir = getAgentDir();
+	await mkdir(agentDir, { recursive: true });
+	await writeFile(join(agentDir, "telegram.json"), JSON.stringify(config, null, "\t") + "\n", {
+		encoding: "utf8",
+		mode: 0o600,
+	});
 }
 
 export default function (pi: ExtensionAPI) {
+	const agentDir = getAgentDir();
+	const tempDir = join(agentDir, "tmp", "telegram");
 	let config: TelegramConfig = {};
 	let pollingController: AbortController | undefined;
-	let pollingPromise: Promise<void> | undefined;
+	let pollingPromise: Promise<number | undefined> | undefined;
+	let pollingStart: Promise<boolean> | undefined;
+	let pollingStop: Promise<void> | undefined;
+	let connectionLock: TelegramConnectionLock | undefined;
+	let connectionBlocked = false;
+	let newSessionChatId: number | undefined;
+	let creatingSession = false;
+	let sessionClosing = false;
 	let queuedTelegramTurns: PendingTelegramTurn[] = [];
 	let activeTelegramTurn: ActiveTelegramTurn | undefined;
+	let consoleMirror: ConsoleMirror | undefined;
+	let consoleDelivery = Promise.resolve();
+	let pendingConsoleReplies = 0;
 	let typingInterval: ReturnType<typeof setInterval> | undefined;
 	let currentAbort: (() => void) | undefined;
 	let preserveQueuedTurnsAsHistory = false;
@@ -311,7 +361,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.setStatus("telegram", `${label} ${theme.fg("error", "error")} ${theme.fg("muted", error)}`);
 			return;
 		}
-		if (!config.botToken) {
+		if (!config.botToken && !connectionBlocked) {
 			ctx.ui.setStatus("telegram", `${label} ${theme.fg("muted", "not configured")}`);
 			return;
 		}
@@ -345,7 +395,11 @@ export default function (pi: ExtensionAPI) {
 		});
 			const data = (await response.json()) as TelegramApiResponse<TResponse>;
 		if (!data.ok || data.result === undefined) {
-			throw new Error(data.description || `Telegram API ${method} failed`);
+			const message = data.description || `Telegram API ${method} failed`;
+			if (data.error_code === 429 || response.status === 429) {
+				throw new TelegramRateLimitError(message, data.parameters?.retry_after ?? 1);
+			}
+			throw new Error(message);
 		}
 		return data.result;
 	}
@@ -380,23 +434,27 @@ export default function (pi: ExtensionAPI) {
 	async function downloadTelegramFile(fileId: string, suggestedName: string): Promise<string> {
 		if (!config.botToken) throw new Error("Telegram bot token is not configured");
 		const file = await callTelegram<TelegramGetFileResult>("getFile", { file_id: fileId });
-		await mkdir(TEMP_DIR, { recursive: true });
-		const targetPath = join(TEMP_DIR, `${Date.now()}-${sanitizeFileName(suggestedName)}`);
+		await mkdir(tempDir, { recursive: true, mode: 0o700 });
+		const targetPath = join(tempDir, `${Date.now()}-${sanitizeFileName(suggestedName)}`);
 		const response = await fetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`);
 		if (!response.ok) throw new Error(`Failed to download Telegram file: ${response.status}`);
 		const arrayBuffer = await response.arrayBuffer();
-		await writeFile(targetPath, Buffer.from(arrayBuffer));
+		await writeFile(targetPath, Buffer.from(arrayBuffer), { mode: 0o600 });
 		return targetPath;
 	}
 
-	function startTypingLoop(ctx: ExtensionContext, chatId?: number): void {
-		const targetChatId = chatId ?? activeTelegramTurn?.chatId;
-		if (typingInterval || targetChatId === undefined) return;
+	function startTypingLoop(ctx: ExtensionContext, chatId: number): void {
+		const signal = pollingController?.signal;
+		if (typingInterval || !signal || signal.aborted) return;
 
 		const sendTyping = async (): Promise<void> => {
+			if (signal.aborted || config.allowedUserId !== chatId) return;
 			try {
-				await callTelegram("sendChatAction", { chat_id: targetChatId, action: "typing" });
+				await callTelegram("sendChatAction", { chat_id: chatId, action: "typing" }, {
+					signal: AbortSignal.any([signal, AbortSignal.timeout(CONSOLE_SEND_TIMEOUT_MS)]),
+				});
 			} catch (error) {
+				if (signal.aborted) return;
 				const message = error instanceof Error ? error.message : String(error);
 				updateStatus(ctx, `typing failed: ${message}`);
 			}
@@ -505,17 +563,40 @@ export default function (pi: ExtensionAPI) {
 		return state.messageId !== undefined;
 	}
 
-	async function sendTextReply(chatId: number, _replyToMessageId: number, text: string): Promise<number | undefined> {
-		const chunks = chunkParagraphs(text);
-		let lastMessageId: number | undefined;
-		for (const chunk of chunks) {
-			const sent = await callTelegram<TelegramSentMessage>("sendMessage", {
-				chat_id: chatId,
-				text: chunk,
-			});
-			lastMessageId = sent.message_id;
+	async function sendTextReply(chatId: number, text: string, signal?: AbortSignal): Promise<void> {
+		for (const chunk of chunkParagraphs(text)) {
+			for (let retries = 0; ; retries++) {
+				const sendSignal = signal && AbortSignal.any([signal, AbortSignal.timeout(CONSOLE_SEND_TIMEOUT_MS)]);
+				try {
+					await callTelegram<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: chunk }, { signal: sendSignal });
+					break;
+				} catch (error) {
+					if (
+						!signal || signal.aborted || !(error instanceof TelegramRateLimitError) ||
+						retries >= CONSOLE_MAX_RATE_LIMIT_RETRIES || error.retryAfterSeconds > CONSOLE_MAX_RETRY_DELAY_SECONDS
+					) throw error;
+					// Telegram explicitly rejected this chunk, so retrying it won't resend earlier chunks.
+					await delay(Math.max(1, error.retryAfterSeconds) * 1000, undefined, { signal });
+				}
+			}
 		}
-		return lastMessageId;
+	}
+
+	function queueConsoleReply(mirror: ConsoleMirror, text: string, ctx: ExtensionContext): void {
+		pendingConsoleReplies++;
+		consoleDelivery = consoleDelivery
+			.then(async () => {
+				if (mirror.signal.aborted || config.allowedUserId !== mirror.chatId) return;
+				await sendTextReply(mirror.chatId, text, mirror.signal);
+			})
+			.catch((error: unknown) => {
+				if (mirror.signal.aborted) return;
+				const message = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`Telegram: could not send console reply (${message})`, "warning");
+			})
+			.finally(() => {
+				pendingConsoleReplies--;
+			});
 	}
 
 	async function sendQueuedAttachments(turn: ActiveTelegramTurn): Promise<void> {
@@ -535,7 +616,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				await sendTextReply(turn.chatId, turn.replyToMessageId, `Failed to send attachment ${attachment.fileName}: ${message}`);
+				await sendTextReply(turn.chatId, `Failed to send attachment ${attachment.fileName}: ${message}`);
 			}
 		}
 	}
@@ -639,6 +720,10 @@ export default function (pi: ExtensionAPI) {
 
 	async function promptForConfig(ctx: ExtensionContext): Promise<void> {
 		if (!ctx.hasUI || setupInProgress) return;
+		if (connectionLock || pollingStart || pollingStop) {
+			ctx.ui.notify("Run /telegram-disconnect before changing this session's Telegram bot.", "warning");
+			return;
+		}
 		setupInProgress = true;
 		try {
 			const token = await ctx.ui.input("Telegram bot token", "123456:ABCDEF...");
@@ -654,23 +739,36 @@ export default function (pi: ExtensionAPI) {
 
 			nextConfig.botId = data.result.id;
 			nextConfig.botUsername = data.result.username;
-			config = nextConfig;
-			await writeConfig(config);
-			ctx.ui.notify(`Telegram bot connected: @${config.botUsername ?? "unknown"}`, "info");
-			ctx.ui.notify("Send /start to your bot in Telegram to pair this extension with your account.", "info");
-			await startPolling(ctx);
-			updateStatus(ctx);
+			const started = await startPolling(ctx, nextConfig, async () => {
+				await writeConfig(nextConfig);
+				return nextConfig;
+			});
+			if (started) {
+				ctx.ui.notify(`Telegram bot connected: @${config.botUsername ?? "unknown"}`, "info");
+				ctx.ui.notify("Send /start to your bot in Telegram to pair this extension with your account.", "info");
+			}
 		} finally {
 			setupInProgress = false;
 		}
 	}
 
-	async function stopPolling(): Promise<void> {
+	async function releaseConnectionLock(): Promise<void> {
+		const lock = connectionLock;
+		connectionLock = undefined;
+		await lock?.release();
+	}
+
+	function stopPolling(keepLock = false): Promise<void> {
+		if (pollingStop) return pollingStop;
 		stopTypingLoop();
 		pollingController?.abort();
 		pollingController = undefined;
-		await pollingPromise?.catch(() => undefined);
-		pollingPromise = undefined;
+		pollingStop = (async () => {
+			await pollingStart;
+			await pollingPromise?.catch(() => undefined);
+			if (!keepLock) await releaseConnectionLock();
+		})().finally(() => { pollingStop = undefined; });
+		return pollingStop;
 	}
 
 	function formatTelegramHistoryText(rawText: string, files: DownloadedTelegramFile[]): string {
@@ -728,7 +826,6 @@ export default function (pi: ExtensionAPI) {
 
 		return {
 			chatId: firstMessage.chat.id,
-			replyToMessageId: firstMessage.message_id,
 			queuedAttachments: [],
 			content,
 			historyText: formatTelegramHistoryText(rawText, files),
@@ -748,28 +845,28 @@ export default function (pi: ExtensionAPI) {
 				}
 				currentAbort();
 				updateStatus(ctx);
-				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Aborted current turn.");
+				await sendTextReply(firstMessage.chat.id, "Aborted current turn.");
 			} else {
-				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "No active turn.");
+				await sendTextReply(firstMessage.chat.id, "No active turn.");
 			}
 			return;
 		}
 
 		if (lower === "/compact") {
 			if (!ctx.isIdle()) {
-				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Cannot compact while pi is busy. Send \"stop\" first.");
+				await sendTextReply(firstMessage.chat.id, "Cannot compact while pi is busy. Send \"stop\" first.");
 				return;
 			}
 			ctx.compact({
 				onComplete: () => {
-					void sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Compaction completed.");
+					void sendTextReply(firstMessage.chat.id, "Compaction completed.");
 				},
 				onError: (error) => {
 					const message = error instanceof Error ? error.message : String(error);
-					void sendTextReply(firstMessage.chat.id, firstMessage.message_id, `Compaction failed: ${message}`);
+					void sendTextReply(firstMessage.chat.id, `Compaction failed: ${message}`);
 				},
 			});
-			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Compaction started.");
+			await sendTextReply(firstMessage.chat.id, "Compaction started.");
 			return;
 		}
 
@@ -816,15 +913,14 @@ export default function (pi: ExtensionAPI) {
 			if (lines.length === 0) {
 				lines.push("No usage data yet.");
 			}
-			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, lines.join("\n"));
+			await sendTextReply(firstMessage.chat.id, lines.join("\n"));
 			return;
 		}
 
 		if (lower === "/help" || lower === "/start") {
 			await sendTextReply(
 				firstMessage.chat.id,
-				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /compact, stop.`,
+				`Send me a message and I will forward it to pi. Commands: /status, /compact, /new (start a fresh session), stop.`,
 			);
 			if (config.allowedUserId === undefined && firstMessage.from) {
 				config.allowedUserId = firstMessage.from.id;
@@ -838,11 +934,15 @@ export default function (pi: ExtensionAPI) {
 		preserveQueuedTurnsAsHistory = false;
 		const turn = await createTelegramTurn(messages, historyTurns);
 		queuedTelegramTurns.push(turn);
-		if (ctx.isIdle()) {
-			startTypingLoop(ctx, turn.chatId);
-			updateStatus(ctx);
-			pi.sendUserMessage(turn.content);
-		}
+		dispatchNextTelegramTurn(ctx);
+	}
+
+	function dispatchNextTelegramTurn(ctx: ExtensionContext): void {
+		const nextTurn = queuedTelegramTurns[0];
+		if (!nextTurn || preserveQueuedTurnsAsHistory || consoleMirror || !pollingController || !ctx.isIdle()) return;
+		startTypingLoop(ctx, nextTurn.chatId);
+		updateStatus(ctx);
+		pi.sendUserMessage(nextTurn.content);
 	}
 
 	async function handleAuthorizedTelegramMessage(message: TelegramMessage, ctx: ExtensionContext): Promise<void> {
@@ -864,7 +964,11 @@ export default function (pi: ExtensionAPI) {
 		await dispatchAuthorizedTelegramMessages([message], ctx);
 	}
 
-	async function handleUpdate(update: TelegramUpdate, ctx: ExtensionContext): Promise<void> {
+	function canStartNewSession(ctx: ExtensionContext): boolean {
+		return ctx.isIdle() && !ctx.hasPendingMessages() && queuedTelegramTurns.length === 0 && mediaGroups.size === 0;
+	}
+
+	async function handleUpdate(update: TelegramUpdate, ctx: ExtensionContext): Promise<number | undefined> {
 		const message = update.message || update.edited_message;
 		if (!message || message.chat.type !== "private" || !message.from || message.from.is_bot) return;
 
@@ -872,18 +976,28 @@ export default function (pi: ExtensionAPI) {
 			config.allowedUserId = message.from.id;
 			await writeConfig(config);
 			updateStatus(ctx);
-			await sendTextReply(message.chat.id, message.message_id, "Telegram bridge paired with this account.");
+			await sendTextReply(message.chat.id, "Telegram bridge paired with this account.");
 		}
 
 		if (message.from.id !== config.allowedUserId) {
-			await sendTextReply(message.chat.id, message.message_id, "This bot is not authorized for your account.");
+			await sendTextReply(message.chat.id, "This bot is not authorized for your account.");
 			return;
+		}
+
+		const command = message.text?.trim().toLowerCase();
+		if (command === "/new" || command === `/${newSessionCommand}`) {
+			if (update.edited_message) return;
+			if (creatingSession || !canStartNewSession(ctx)) {
+				await sendTextReply(message.chat.id, "Pi is busy or has queued messages. Try /new again when it is idle.");
+				return;
+			}
+			return message.chat.id;
 		}
 
 		await handleAuthorizedTelegramMessage(message, ctx);
 	}
 
-	async function pollLoop(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
+	async function pollLoop(ctx: ExtensionContext, signal: AbortSignal): Promise<number | undefined> {
 		if (!config.botToken) return;
 
 		try {
@@ -918,9 +1032,12 @@ export default function (pi: ExtensionAPI) {
 					{ signal },
 				);
 				for (const update of updates) {
+					if (signal.aborted) return;
 					config.lastUpdateId = update.update_id;
 					await writeConfig(config);
-					await handleUpdate(update, ctx);
+					const newSessionChatId = await handleUpdate(update, ctx);
+					// Stop at the command. The new poller reads the persisted offset and gets the rest.
+					if (newSessionChatId !== undefined) return newSessionChatId;
 				}
 			} catch (error) {
 				if (signal.aborted) return;
@@ -933,16 +1050,105 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	async function startPolling(ctx: ExtensionContext): Promise<void> {
-		if (!config.botToken || pollingPromise) return;
-		pollingController = new AbortController();
-		pollingPromise = pollLoop(ctx, pollingController.signal).finally(() => {
-			pollingPromise = undefined;
-			pollingController = undefined;
+	function startPolling(
+		ctx: ExtensionContext,
+		candidate = config,
+		prepareConfig: () => Promise<TelegramConfig> = async () => candidate,
+	): Promise<boolean> {
+		const token = candidate.botToken;
+		if (!token || sessionClosing || pollingStop) return Promise.resolve(false);
+		if (pollingStart) return pollingStart;
+		if (pollingPromise) return Promise.resolve(true);
+		connectionBlocked = false;
+		pollingStart = (async () => {
+			try {
+				const botKey = getTelegramBotKey(token);
+				if (connectionLock && connectionLock.botKey !== botKey) await releaseConnectionLock();
+				connectionLock ??= await tryLockTelegramBot(botKey);
+				if (!connectionLock) {
+					connectionBlocked = true;
+					updateStatus(ctx);
+					ctx.ui.notify("Telegram bot is already connected in another Pi session. Run /telegram-disconnect there first.", "warning");
+					return false;
+				}
+				if (sessionClosing || pollingStop) return false;
+				const latestConfig = await prepareConfig();
+				if (sessionClosing || pollingStop) return false;
+				if (!latestConfig.botToken || getTelegramBotKey(latestConfig.botToken) !== botKey) {
+					throw new Error("Telegram configuration changed. Try /telegram-connect again.");
+				}
+				config = latestConfig;
+			} catch (error) {
+				await releaseConnectionLock();
+				const message = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`Telegram could not connect: ${message}`, "error");
+				return false;
+			}
+
+			const controller = new AbortController();
+			pollingController = controller;
+			let handoffPending = false;
+			pollingPromise = pollLoop(ctx, controller.signal).then((chatId) => {
+				handoffPending = chatId !== undefined;
+				return chatId;
+			}).finally(async () => {
+				// Keep ownership until shutdown hands it off after a Telegram /new.
+				if (!handoffPending && !controller.signal.aborted) await releaseConnectionLock();
+				pollingPromise = undefined;
+				pollingController = undefined;
+				updateStatus(ctx);
+			});
+			// Dispatch only after polling exits: session_shutdown waits for the old poller.
+			void pollingPromise.then((chatId) => {
+				if (chatId === undefined || controller.signal.aborted || pollingStop || sessionClosing) return;
+				newSessionChatId = chatId;
+				pi.sendUserMessage(`/${newSessionCommand}`, { expandPromptTemplates: true });
+			}).catch(() => undefined);
 			updateStatus(ctx);
-		});
-		updateStatus(ctx);
+			return true;
+		})().finally(() => { pollingStart = undefined; });
+		return pollingStart;
 	}
+
+	pi.registerCommand(newSessionCommand, {
+		description: "Start a fresh session and keep the Telegram bridge connected",
+		handler: async (args, ctx) => {
+			if (args.trim() || creatingSession) {
+				ctx.ui.notify(args.trim() ? `Usage: /${newSessionCommand}` : "A new session is already starting.", "warning");
+				return;
+			}
+
+			const chatId = newSessionChatId;
+			async function reportNotSwitched(message: string) {
+				if (sessionClosing) return;
+				ctx.ui.notify(message, "warning");
+				if (chatId !== undefined) {
+					if (!(await startPolling(ctx))) return;
+					dispatchNextTelegramTurn(ctx);
+					await sendTextReply(chatId, message, AbortSignal.timeout(CONSOLE_SEND_TIMEOUT_MS));
+				}
+			}
+
+			creatingSession = true;
+			try {
+				if (!canStartNewSession(ctx)) {
+					await reportNotSwitched("Pi is busy or has queued messages. Try again when it is idle.");
+					return;
+				}
+				const result = await ctx.newSession({
+					withSession: async (replacement) => replacement.ui.notify("Started a fresh session.", "info"),
+				}).catch(async (error: unknown) => {
+					if (sessionClosing) throw error;
+					const message = error instanceof Error ? error.message : String(error);
+					await reportNotSwitched(`Could not start a fresh session: ${message}`);
+				});
+				if (result?.cancelled) await reportNotSwitched("New session cancelled.");
+			} finally {
+				creatingSession = false;
+				newSessionChatId = undefined;
+			}
+		},
+	});
 
 	pi.registerTool({
 		name: "telegram_attach",
@@ -991,9 +1197,10 @@ export default function (pi: ExtensionAPI) {
 			const status = [
 				`bot: ${config.botUsername ? `@${config.botUsername}` : "not configured"}`,
 				`allowed user: ${config.allowedUserId ?? "not paired"}`,
-				`polling: ${pollingPromise ? "running" : "stopped"}`,
+				`polling: ${pollingPromise ? "running" : connectionBlocked ? "stopped (bot in use by another Pi session)" : "stopped"}`,
 				`active telegram turn: ${activeTelegramTurn ? "yes" : "no"}`,
 				`queued telegram turns: ${queuedTelegramTurns.length}`,
+				`pending console replies: ${pendingConsoleReplies}`,
 			];
 			ctx.ui.notify(status.join(" | "), "info");
 		},
@@ -1002,13 +1209,23 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("telegram-connect", {
 		description: "Start the Telegram bridge in this pi session",
 		handler: async (_args, ctx) => {
-			config = await readConfig();
-			if (!config.botToken) {
+			if (pollingStart || pollingStop || setupInProgress || creatingSession) {
+				ctx.ui.notify("Telegram connection is changing. Try /telegram-status in a moment.", "info");
+				return;
+			}
+			if (pollingPromise) {
+				ctx.ui.notify("Telegram is already connected in this Pi session.", "info");
+				return;
+			}
+			const candidate = await readConfig();
+			if (!candidate.botToken) {
 				await promptForConfig(ctx);
 				return;
 			}
-			await startPolling(ctx);
+			// Reload the saved offset after taking ownership, in case the old session just disconnected.
+			const started = await startPolling(ctx, candidate, readConfig);
 			updateStatus(ctx);
+			if (started) ctx.ui.notify("Telegram polling started in this Pi session.", "info");
 		},
 	});
 
@@ -1016,17 +1233,47 @@ export default function (pi: ExtensionAPI) {
 		description: "Stop the Telegram bridge in this pi session",
 		handler: async (_args, ctx) => {
 			await stopPolling();
+			connectionBlocked = false;
 			updateStatus(ctx);
+			ctx.ui.notify("Telegram is disconnected in this Pi session.", "info");
 		},
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		config = await readConfig();
-		await mkdir(TEMP_DIR, { recursive: true });
+		await mkdir(tempDir, { recursive: true, mode: 0o700 });
+		const handoff = processState[connectionHandoffKey];
+		if (handoff?.agentDir === agentDir) {
+			delete processState[connectionHandoffKey];
+			clearTimeout(handoff.releaseTimer);
+			const matches = handoff.reason === event.reason && (handoff.reason === "reload"
+				? handoff.sessionId === ctx.sessionManager.getSessionId()
+				: handoff.targetSessionFile === ctx.sessionManager.getSessionFile());
+			if (matches && config.botToken) {
+				connectionLock = handoff.lock;
+				const started = await startPolling(ctx);
+				if (started && handoff.reason === "new" &&
+					handoff.replyChatId !== undefined && handoff.replyChatId === config.allowedUserId) {
+					void sendTextReply(handoff.replyChatId, "Started a fresh Pi session. Telegram is still connected.",
+						AbortSignal.timeout(CONSOLE_SEND_TIMEOUT_MS)).catch(() => undefined);
+				}
+			} else {
+				await handoff.lock?.release();
+			}
+		}
 		updateStatus(ctx);
 	});
 
-	pi.on("session_shutdown", async (_event, _ctx) => {
+	pi.on("session_shutdown", async (event, ctx) => {
+		sessionClosing = true;
+		let handoff: ConnectionHandoff | undefined;
+		const lock = connectionLock;
+		const connected = pollingController !== undefined;
+		if (lock && event.reason === "new" && (connected || newSessionChatId !== undefined)) {
+			handoff = { agentDir, lock, reason: "new", targetSessionFile: event.targetSessionFile, replyChatId: newSessionChatId };
+		} else if (lock && event.reason === "reload" && connected) {
+			handoff = { agentDir, lock, reason: "reload", sessionId: ctx.sessionManager.getSessionId() };
+		}
 		queuedTelegramTurns = [];
 		for (const state of mediaGroups.values()) {
 			if (state.flushTimer) clearTimeout(state.flushTimer);
@@ -1036,13 +1283,37 @@ export default function (pi: ExtensionAPI) {
 			await clearPreview(activeTelegramTurn.chatId);
 		}
 		activeTelegramTurn = undefined;
+		consoleMirror = undefined;
 		currentAbort = undefined;
 		preserveQueuedTurnsAsHistory = false;
-		await stopPolling();
+		await stopPolling(handoff !== undefined);
+		// Pi recreates extension instances on /new and /reload; transfer the lock without the poller or token.
+		if (handoff && lock && connectionLock === lock) {
+			connectionLock = undefined;
+			processState[connectionHandoffKey] = handoff;
+			// A failed reload (or one that removes this extension) may never start a replacement.
+			const pendingHandoff = handoff;
+			handoff.releaseTimer = setTimeout(() => {
+				pendingHandoff.lock = undefined;
+				void lock.release().catch(() => undefined);
+			}, CONNECTION_HANDOFF_TIMEOUT_MS);
+			handoff.releaseTimer.unref();
+		}
 	});
 
-	pi.on("before_agent_start", async (event) => {
-		const suffix = isTelegramPrompt(event.prompt)
+	pi.on("before_agent_start", async (event, ctx) => {
+		const fromTelegram = event.messageType === "user" && isTelegramPrompt(event.prompt);
+		if (fromTelegram) {
+			activeTelegramTurn = queuedTelegramTurns.shift();
+		} else if (event.messageType === "user" && ctx.mode === "tui") {
+			const signal = pollingController?.signal;
+			// A user's ID is also the chat ID of their private bot DM.
+			const chatId = config.allowedUserId;
+			if (signal && !signal.aborted && chatId !== undefined) {
+				consoleMirror = { chatId, signal };
+			}
+		}
+		const suffix = fromTelegram
 			? `${SYSTEM_PROMPT_SUFFIX}\n- The current user message came from Telegram.`
 			: SYSTEM_PROMPT_SUFFIX;
 		return {
@@ -1052,13 +1323,10 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_start", async (_event, ctx) => {
 		currentAbort = () => ctx.abort();
-		if (!activeTelegramTurn && queuedTelegramTurns.length > 0) {
-			const nextTurn = queuedTelegramTurns.shift();
-			if (nextTurn) {
-				activeTelegramTurn = { ...nextTurn };
-				previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
-				startTypingLoop(ctx);
-			}
+		if (activeTelegramTurn) {
+			startTypingLoop(ctx, activeTelegramTurn.chatId);
+		} else if (consoleMirror && !consoleMirror.signal.aborted) {
+			startTypingLoop(ctx, consoleMirror.chatId);
 		}
 		updateStatus(ctx);
 	});
@@ -1080,10 +1348,28 @@ export default function (pi: ExtensionAPI) {
 		schedulePreviewFlush(activeTelegramTurn.chatId);
 	});
 
+	pi.on("message_end", (event, ctx) => {
+		const mirror = consoleMirror;
+		const message = event.message;
+		if (!mirror || mirror.signal.aborted || message.role !== "assistant") return;
+		// Record the latest error without sending it yet: Pi may recover automatically.
+		mirror.errorMessage = message.stopReason === "error"
+			? message.errorMessage?.trim() || "Pi failed while processing the request."
+			: undefined;
+		if (message.stopReason === "aborted" || message.stopReason === "error") return;
+		// Tool-call messages can include visible progress text. Don't wait for the tools
+		// or the rest of the run to finish, and don't forward thinking or tool blocks.
+		const text = getMessageText(message);
+		if (text) queueConsoleReply(mirror, text, ctx);
+	});
+
 	pi.on("agent_end", async (event, ctx) => {
 		const turn = activeTelegramTurn;
-		currentAbort = undefined;
-		stopTypingLoop();
+		// Keep the console indicator and stop command active through retries.
+		if (!consoleMirror) {
+			currentAbort = undefined;
+			stopTypingLoop();
+		}
 		activeTelegramTurn = undefined;
 		updateStatus(ctx);
 		if (!turn) return;
@@ -1095,7 +1381,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (assistant.stopReason === "error") {
 			await clearPreview(turn.chatId);
-			await sendTextReply(turn.chatId, turn.replyToMessageId, assistant.errorMessage || "Telegram bridge: pi failed while processing the request.");
+			await sendTextReply(turn.chatId, assistant.errorMessage || "Telegram bridge: pi failed while processing the request.");
 			return;
 		}
 
@@ -1106,25 +1392,27 @@ export default function (pi: ExtensionAPI) {
 
 		if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
 			const finalized = await finalizePreview(turn.chatId);
-			if (!finalized && turn.queuedAttachments.length > 0 && !finalText) {
-				await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
-			}
+			if (!finalized) await sendTextReply(turn.chatId, finalText);
 		} else {
 			await clearPreview(turn.chatId);
 			if (finalText) {
-				await sendTextReply(turn.chatId, turn.replyToMessageId, finalText);
+				await sendTextReply(turn.chatId, finalText);
 			} else if (turn.queuedAttachments.length > 0) {
-				await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
+				await sendTextReply(turn.chatId, "Attached requested file(s).");
 			}
 		}
 
 		await sendQueuedAttachments(turn);
+	});
 
-		if (queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
-			const nextTurn = queuedTelegramTurns[0];
-			startTypingLoop(ctx, nextTurn.chatId);
-			updateStatus(ctx);
-			pi.sendUserMessage(nextTurn.content);
+	pi.on("agent_settled", (event, ctx) => {
+		currentAbort = undefined;
+		stopTypingLoop();
+		const mirror = consoleMirror;
+		consoleMirror = undefined;
+		if (!event.aborted && mirror?.errorMessage && !mirror.signal.aborted) {
+			queueConsoleReply(mirror, mirror.errorMessage, ctx);
 		}
+		dispatchNextTelegramTurn(ctx);
 	});
 }
