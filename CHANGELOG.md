@@ -11,3 +11,4 @@ First standalone fork release, based on `badlogic/pi-telegram` 0.1.0.
 - Target Pi 1.12 with the current Pi and TypeBox package names.
 - Refuse a second local Pi session for the same bot before polling. Retain ownership across `/reload` and `/new`; disconnecting or exiting releases it.
 - Show connect and disconnect feedback. When ownership prevents a connection, keep the footer `disconnected` and explain the refusal in the warning and `/telegram-status`.
+- Keep Telegram replies routed through Pi’s automatic provider retries, and report a provider error only if the run ultimately fails.

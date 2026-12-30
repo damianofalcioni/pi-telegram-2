@@ -152,7 +152,13 @@ interface PendingTelegramTurn {
 	historyText: string;
 }
 
-type ActiveTelegramTurn = PendingTelegramTurn;
+interface AssistantReply {
+	text?: string;
+	stopReason?: string;
+	errorMessage?: string;
+}
+
+type ActiveTelegramTurn = PendingTelegramTurn & { reply?: AssistantReply };
 
 interface ConsoleMirror {
 	chatId: number;
@@ -507,6 +513,7 @@ export default function (pi: ExtensionAPI) {
 	async function flushPreview(chatId: number): Promise<void> {
 		const state = previewState;
 		if (!state) return;
+		clearTimeout(state.flushTimer);
 		state.flushTimer = undefined;
 		const text = state.pendingText.trim();
 		if (!text || text === state.lastSentText) return;
@@ -621,7 +628,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	function extractAssistantText(messages: AgentMessage[]): { text?: string; stopReason?: string; errorMessage?: string } {
+	function extractAssistantText(messages: AgentMessage[]): AssistantReply {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i] as unknown as Record<string, unknown>;
 			if (message.role !== "assistant") continue;
@@ -939,7 +946,7 @@ export default function (pi: ExtensionAPI) {
 
 	function dispatchNextTelegramTurn(ctx: ExtensionContext): void {
 		const nextTurn = queuedTelegramTurns[0];
-		if (!nextTurn || preserveQueuedTurnsAsHistory || consoleMirror || !pollingController || !ctx.isIdle()) return;
+		if (!nextTurn || preserveQueuedTurnsAsHistory || activeTelegramTurn || consoleMirror || !pollingController || !ctx.isIdle()) return;
 		startTypingLoop(ctx, nextTurn.chatId);
 		updateStatus(ctx);
 		pi.sendUserMessage(nextTurn.content);
@@ -965,7 +972,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function canStartNewSession(ctx: ExtensionContext): boolean {
-		return ctx.isIdle() && !ctx.hasPendingMessages() && queuedTelegramTurns.length === 0 && mediaGroups.size === 0;
+		return ctx.isIdle() && !activeTelegramTurn && !ctx.hasPendingMessages() && queuedTelegramTurns.length === 0 && mediaGroups.size === 0;
 	}
 
 	async function handleUpdate(update: TelegramUpdate, ctx: ExtensionContext): Promise<number | undefined> {
@@ -1363,19 +1370,19 @@ export default function (pi: ExtensionAPI) {
 		if (text) queueConsoleReply(mirror, text, ctx);
 	});
 
-	pi.on("agent_end", async (event, ctx) => {
+	pi.on("agent_end", async (event) => {
 		const turn = activeTelegramTurn;
-		// Keep the console indicator and stop command active through retries.
-		if (!consoleMirror) {
-			currentAbort = undefined;
-			stopTypingLoop();
-		}
-		activeTelegramTurn = undefined;
-		updateStatus(ctx);
 		if (!turn) return;
+		// Pi emits agent_end for each attempt, including ones it will retry without a new prompt.
+		turn.reply = extractAssistantText(event.messages);
+		if (turn.reply.stopReason === "error" || turn.reply.stopReason === "aborted") {
+			await clearPreview(turn.chatId);
+		}
+	});
 
-		const assistant = extractAssistantText(event.messages);
-		if (assistant.stopReason === "aborted") {
+	async function finishTelegramTurn(turn: ActiveTelegramTurn, aborted: boolean): Promise<void> {
+		const assistant = turn.reply ?? {};
+		if (aborted || assistant.stopReason === "aborted") {
 			await clearPreview(turn.chatId);
 			return;
 		}
@@ -1403,16 +1410,22 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		await sendQueuedAttachments(turn);
-	});
+	}
 
-	pi.on("agent_settled", (event, ctx) => {
+	pi.on("agent_settled", async (event, ctx) => {
 		currentAbort = undefined;
 		stopTypingLoop();
 		const mirror = consoleMirror;
 		consoleMirror = undefined;
-		if (!event.aborted && mirror?.errorMessage && !mirror.signal.aborted) {
-			queueConsoleReply(mirror, mirror.errorMessage, ctx);
+		try {
+			if (activeTelegramTurn) await finishTelegramTurn(activeTelegramTurn, event.aborted);
+			if (!event.aborted && mirror?.errorMessage && !mirror.signal.aborted) {
+				queueConsoleReply(mirror, mirror.errorMessage, ctx);
+			}
+		} finally {
+			activeTelegramTurn = undefined;
+			updateStatus(ctx);
+			dispatchNextTelegramTurn(ctx);
 		}
-		dispatchNextTelegramTurn(ctx);
 	});
 }

@@ -146,6 +146,70 @@ test("uses the active profile and mirrors visible console text and only final er
   assert.equal(f.sent().length, 4);
 });
 
+test("keeps Telegram replies and queued prompts routed through provider retries", async (t) => {
+  const f = await fixture(t);
+  const session = f.create("retry");
+  const streamError = "OpenAI Responses stream ended before a terminal response event";
+  let idle = true;
+  let abortRequested = false;
+  session.ctx.isIdle = () => idle;
+  session.ctx.abort = () => { abortRequested = true; };
+  const start = async (expected) => {
+    assert.equal(session.prompts.shift()?.[0].text, `[telegram] ${expected}`);
+    idle = false;
+    await session.emit("before_agent_start", { messageType: "user", prompt: `[telegram] ${expected}`, systemPrompt: "" });
+    await session.emit("agent_start", {});
+  };
+  const attempt = async (message) => {
+    await session.emit("message_start", { message });
+    await session.emit("message_update", { message });
+    await session.emit("message_end", { message });
+    await session.emit("agent_end", { messages: [message] });
+  };
+  const settle = async (aborted = false) => {
+    idle = true;
+    await session.emit("agent_settled", { aborted });
+  };
+  const receive = async (id, text) => {
+    f.updates.push([incoming(id, text)]);
+    await waitFor(() => f.calls.some(({ method, request }) => method === "getUpdates" && request.offset === id + 1));
+  };
+
+  await session.emit("session_start", { reason: "startup" });
+  await session.run("telegram-connect");
+  await receive(6, "first prompt");
+  await start("first prompt");
+  await receive(7, "queued prompt");
+  await attempt(assistant("Partial failed output", "error", streamError));
+  assert.deepEqual(f.sent(), [], "Do not forward errors while Pi may still recover");
+  assert.deepEqual(session.prompts, [], "The next prompt waits until the current run settles");
+  await session.emit("agent_start", {}); // Retry: no new before_agent_start.
+  await attempt(assistant("Recovered reply"));
+  await settle();
+  assert.deepEqual(f.sent(), ["Recovered reply"]);
+
+  await start("queued prompt");
+  await attempt(assistant("", "error", streamError));
+  await session.emit("agent_start", {});
+  await attempt(assistant("", "error", streamError));
+  await settle();
+  assert.deepEqual(f.sent(), ["Recovered reply", streamError], "Report only the final failure");
+
+  await receive(8, "prompt after final error");
+  await start("prompt after final error");
+  await attempt(assistant("Reply after final error"));
+  await settle();
+  assert.deepEqual(f.sent(), ["Recovered reply", streamError, "Reply after final error"]);
+
+  await receive(9, "prompt to abort");
+  await start("prompt to abort");
+  await attempt(assistant("", "error", streamError));
+  await receive(10, "/stop");
+  assert.equal(abortRequested, true);
+  await settle(true);
+  assert.deepEqual(f.sent(), ["Recovered reply", streamError, "Reply after final error", "Aborted current turn."]);
+});
+
 test("refuses a second session before polling and lets it connect after disconnect", async (t) => {
   const f = await fixture(t);
   const owner = f.create("owner");
@@ -199,6 +263,7 @@ test("hands a Telegram /new to the replacement poller without consuming later up
   assert.match(next.prompts[0][0].text, /after switch/);
   await next.emit("before_agent_start", { messageType: "user", prompt: next.prompts[0][0].text, systemPrompt: "" });
   await next.emit("agent_end", { messages: [assistant("Final text without a preview")] });
+  await next.emit("agent_settled", { aborted: false });
   assert.ok(f.sent().includes("Final text without a preview"));
 });
 
